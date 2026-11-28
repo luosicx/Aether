@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use candle_core::{Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::generation::LogitsProcessor;
-use candle_transformers::models::qwen2::{Config, Model as Qwen2Model};
+use candle_transformers::models::qwen2::{Config, ModelForCausalLM as Qwen2Model};
 use tokenizers::Tokenizer;
 
 /// 推理配置。对应 MLXInferenceEngine 的加载参数。
@@ -93,7 +93,7 @@ pub struct InferenceEngine {
 }
 
 /// 生成结果（单 token）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedToken {
     /// token 对应的文本片段。
     pub text: String,
@@ -165,6 +165,11 @@ impl InferenceEngine {
             .encode(prompt, true)
             .map_err(|e| InferenceError::Inference(e.to_string()))?;
         let mut input_ids: Vec<u32> = tokens.get_ids().to_vec();
+        if input_ids.is_empty() {
+            return Err(InferenceError::Inference("提示词未产生 token".into()));
+        }
+        loaded.model.clear_kv_cache();
+        let mut seqlen_offset = 0;
 
         let seed = loaded.config.seed.unwrap_or_else(|| {
             use std::time::{SystemTime, UNIX_EPOCH};
@@ -182,19 +187,14 @@ impl InferenceEngine {
         let mut result = Vec::new();
         let mut generated_tokens: Vec<u32> = Vec::new();
 
-        // 逐 token 生成
+        // 首轮 prefill 完整提示词，后续仅前向最后一个 token 并复用 KV cache。
         for _ in 0..loaded.config.max_tokens {
-            let seqlen_offset = input_ids.len().saturating_sub(1);
-
-            // 构造输入 tensor
             let input_tensor = Tensor::new(input_ids.as_slice(), &loaded.device)?.unsqueeze(0)?;
+            let logits = loaded.model.forward(&input_tensor, seqlen_offset)?;
+            seqlen_offset += input_ids.len();
 
-            // 前向传播（无 KV cache，每次全量；简化实现，正确但较慢）
-            let logits = loaded.model.forward(&input_tensor, seqlen_offset, None)?;
-
-            // 取最后一个 token 的 logits
             let logits = logits.squeeze(0)?;
-            let last_row = logits.get(logits.dim(0)? - 1)?;
+            let last_row = logits.get(0)?;
 
             // 应用重复惩罚
             let last_n = loaded.config.repeat_last_n.min(generated_tokens.len());
@@ -230,6 +230,7 @@ impl InferenceEngine {
             });
 
             generated_tokens.push(next_token);
+            input_ids.clear();
             input_ids.push(next_token);
         }
 
@@ -257,6 +258,100 @@ impl Default for InferenceEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::DType;
+    use candle_nn::Activation;
+    use tokenizers::models::wordlevel::WordLevel;
+    use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+    fn tiny_config() -> Config {
+        Config {
+            vocab_size: 8,
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            max_position_embeddings: 16,
+            sliding_window: 16,
+            max_window_layers: 1,
+            tie_word_embeddings: true,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            use_sliding_window: false,
+            hidden_act: Activation::Silu,
+        }
+    }
+
+    fn tiny_tokenizer() -> Tokenizer {
+        let vocab = [("<unk>", 0), ("hello", 1), ("world", 2)]
+            .into_iter()
+            .map(|(token, id)| (token.to_string(), id))
+            .collect();
+        let model = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("<unk>".to_string())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace));
+        tokenizer
+    }
+
+    fn tiny_engine(max_tokens: usize) -> InferenceEngine {
+        let engine = InferenceEngine::new();
+        let device = Device::Cpu;
+        let config = InferenceConfig {
+            temperature: 0.0,
+            max_tokens,
+            seed: Some(42),
+            ..Default::default()
+        };
+        engine
+            .load_from_components(
+                VarBuilder::zeros(DType::F32, &device),
+                tiny_tokenizer(),
+                &tiny_config(),
+                device,
+                config,
+            )
+            .unwrap();
+        engine
+    }
+
+    #[test]
+    fn causal_lm_forward_returns_vocab_logits() {
+        let device = Device::Cpu;
+        let config = tiny_config();
+        let mut model = Qwen2Model::new(&config, VarBuilder::zeros(DType::F32, &device)).unwrap();
+        let input = Tensor::new(&[1u32, 2u32][..], &device)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+
+        let logits = model.forward(&input, 0).unwrap();
+
+        assert_eq!(logits.dims(), &[1, 1, config.vocab_size]);
+    }
+
+    #[test]
+    fn generate_multiple_tokens_uses_incremental_cache() {
+        let engine = tiny_engine(3);
+
+        let tokens = engine.generate("hello world").unwrap();
+
+        assert_eq!(tokens.len(), 3);
+        assert!(tokens.iter().all(|token| !token.is_end));
+    }
+
+    #[test]
+    fn generate_is_repeatable_without_stale_cache() {
+        let engine = tiny_engine(2);
+
+        let first = engine.generate("hello world").unwrap();
+        let second = engine.generate("hello world").unwrap();
+
+        assert_eq!(first, second);
+    }
 
     #[test]
     fn engine_creation() {
