@@ -188,9 +188,7 @@ actor MLXInferenceEngine {
                             temperature: temperature,
                             maxTokens: maxTokens
                         )
-                        // 重新加载以应用新参数（简化实现；后续可缓存 config 复用引擎）
-                        _ = config
-                        let tokens = try engine.generate(prompt: prompt)
+                        let tokens = try engine.generate(prompt: prompt, config: config)
                         for token in tokens {
                             if Task.isCancelled { break }
                             if !token.text.isEmpty {
