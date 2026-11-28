@@ -310,6 +310,43 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: android-release
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'ndk;27.0.12077973'
+
+      - name: Install cargo-ndk
+        run: |
+          if command -v cargo-ndk > /dev/null 2>&1; then
+            cargo-ndk --version
+          else
+            cargo install cargo-ndk --locked
+          fi
+
+      - name: Build Android Rust libraries
+        working-directory: rust
+        run: cargo ndk --platform 29 -t arm64-v8a -t x86_64 build -p aether-core-ffi --release --locked
+
+      - name: Stage Android Rust libraries
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p android/app/src/main/jniLibs/x86_64
+          cp rust/target/aarch64-linux-android/release/libaether_core_ffi.so android/app/src/main/jniLibs/arm64-v8a/
+          cp rust/target/x86_64-linux-android/release/libaether_core_ffi.so android/app/src/main/jniLibs/x86_64/
+          test -s android/app/src/main/jniLibs/arm64-v8a/libaether_core_ffi.so
+          test -s android/app/src/main/jniLibs/x86_64/libaether_core_ffi.so
+
       - name: Build Release APK
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon --stacktrace
@@ -323,6 +360,25 @@ jobs:
             exit 1
           fi
           cp "$APK" "Aether-Android-${RELEASE_VERSION}.apk"
+
+      - name: Verify APK contains Rust libraries
+        run: |
+          APK="Aether-Android-${RELEASE_VERSION}.apk"
+          python3 - "$APK" <<'PY'
+          import sys
+          import zipfile
+
+          required = {
+              "lib/arm64-v8a/libaether_core_ffi.so",
+              "lib/x86_64/libaether_core_ffi.so",
+          }
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              entries = set(apk.namelist())
+          missing = required - entries
+          if missing:
+              raise SystemExit(f"ERROR: APK is missing Rust libraries: {sorted(missing)}")
+          print("Verified Android Rust libraries in APK")
+          PY
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
