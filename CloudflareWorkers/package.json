@@ -11,8 +11,8 @@
     "build:wasm": "../rust/scripts/build-wasm.sh"
   },
   "devDependencies": {
-    "vitest": "^2.0.0",
-    "wrangler": "^3.0.0",
+    "vitest": "^4.1.11",
+    "wrangler": "^4.169.0",
     "yaml": "^2.9.1"
   }
 }
