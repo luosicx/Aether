@@ -16,7 +16,10 @@
 
 #![cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 
-use wasmtime::{Engine, Func, Instance, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime::{
+    Engine, Func, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    TypedFunc,
+};
 
 /// 沙箱配置。对应原 PluginSandbox 的 maxExecutionTime / maxMemoryMB。
 pub struct SandboxConfig {
@@ -50,7 +53,7 @@ pub struct SandboxModule {
 
 /// 沙箱实例（运行时，持有 store + instance）。
 pub struct SandboxInstance {
-    store: Store<()>,
+    store: Store<StoreLimits>,
     instance: Instance,
     memory: Option<Memory>,
     execute_fn: Option<TypedFunc<i32, i32>>,
@@ -127,9 +130,16 @@ impl SandboxModule {
     /// 实例化模块，返回可调用的沙箱实例。
     /// 初始 fuel = config.max_fuel，每次调用 execute 消耗。
     pub fn instantiate(&self) -> Result<SandboxInstance, SandboxError> {
-        let mut store = Store::new(&self.engine, ());
+        // 单线性内存 ABI 避免多块内存分别占用上限而绕过总预算。
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(self.config.max_memory_bytes)
+            .memories(1)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = Store::new(&self.engine, limits);
         // 设置初始 fuel
         let _ = store.set_fuel(self.config.max_fuel);
+        store.limiter(|limits| limits);
 
         let linker = Linker::new(&self.engine);
         let instance = linker
@@ -194,6 +204,9 @@ impl SandboxInstance {
     /// 3. 从线性内存偏移 0 读取返回的 result_len 字节
     pub fn call_json(&mut self, args_json: &str) -> Result<SandboxResult, SandboxError> {
         let args_bytes = args_json.as_bytes();
+        if args_bytes.len() > self.config.max_memory_bytes || args_bytes.len() > i32::MAX as usize {
+            return Err(SandboxError::MemoryLimit);
+        }
         let args_len = args_bytes.len() as i32;
 
         // 阶段1：写入参数到内存偏移 0（借用 self.memory 与 self.store，不调用 self 方法）
@@ -377,6 +390,70 @@ mod tests {
         let mut instance = module.instantiate().expect("instantiate failed");
         let result = instance.call_json("");
         assert!(matches!(result, Err(SandboxError::MissingExecute)));
+    }
+
+    #[test]
+    fn rejects_initial_memory_above_limit() {
+        const OVERSIZED_MEMORY_WAT: &str = r#"
+            (module
+                (memory (export "memory") 17)
+                (func (export "execute") (param i32) (result i32)
+                    i32.const 0))
+        "#;
+        let sb = make_sandbox();
+        let module = load_wat(&sb, OVERSIZED_MEMORY_WAT);
+        assert!(matches!(
+            module.instantiate(),
+            Err(SandboxError::Instantiate(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_multiple_linear_memories() {
+        const MULTIPLE_MEMORIES_WAT: &str = r#"
+            (module
+                (memory (export "memory") 1)
+                (memory 1)
+                (func (export "execute") (param i32) (result i32)
+                    i32.const 0))
+        "#;
+        let sb = make_sandbox();
+        let module = load_wat(&sb, MULTIPLE_MEMORIES_WAT);
+        assert!(matches!(
+            module.instantiate(),
+            Err(SandboxError::Instantiate(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_host_arguments_above_memory_limit() {
+        let sb = make_sandbox();
+        let module = load_wat(&sb, ADD_ONE_WAT);
+        let mut instance = module.instantiate().expect("instantiate failed");
+        let args = "x".repeat(1024 * 1024 + 1);
+
+        assert!(matches!(
+            instance.call_json(&args),
+            Err(SandboxError::MemoryLimit)
+        ));
+    }
+
+    #[test]
+    fn traps_when_plugin_grows_memory_above_limit() {
+        const GROW_MEMORY_WAT: &str = r#"
+            (module
+                (memory (export "memory") 1)
+                (func (export "execute") (param i32) (result i32)
+                    i32.const 16
+                    memory.grow
+                    drop
+                    i32.const 0))
+        "#;
+        let sb = make_sandbox();
+        let module = load_wat(&sb, GROW_MEMORY_WAT);
+        let mut instance = module.instantiate().expect("instantiate failed");
+
+        assert!(instance.call_raw(0).is_err());
     }
 
     #[test]
