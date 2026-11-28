@@ -2,6 +2,11 @@ name = "aether-bff"
 main = "worker.js"
 compatibility_date = "2026-07-01"
 
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
+fallthrough = true
+
 # BFF Token KV namespace：键为 token 字符串，值为用户元数据（存在即合法）
 # 部署后用 `wrangler kv namespace create bff_tokens` 创建并替换下方 id
 [[kv_namespaces]]

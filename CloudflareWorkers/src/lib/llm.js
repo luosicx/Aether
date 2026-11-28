@@ -7,6 +7,8 @@
  * - buildContext: 构建 OpenAI 兼容的 messages 上下文（system + 历史 + 记忆 + RAG）
  */
 
+import { loadCoreWasm } from "./core-wasm.js";
+
 /**
  * 解析上游 endpoint 与 API Key
  * @param {string} provider - deepseek / qwen
@@ -245,13 +247,10 @@ export async function* callLLMStream(env, model, messages, opts = {}) {
 }
 
 // 顶部：WASM 模块懒加载单例（首次调用 parseSSEEvent 时实例化）
-// wasm-bindgen --target web 产物需先调用 default export (init) 完成异步初始化，
-// 再实例化 SseState。init 内部有缓存，重复调用无副作用。
 let _wasmState = null;
 async function getWasmState() {
   if (_wasmState) return _wasmState;
-  const mod = await import("../../wasm/aether_sse.js");
-  await mod.default();
+  const mod = await loadCoreWasm();
   _wasmState = new mod.SseState();
   return _wasmState;
 }

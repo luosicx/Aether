@@ -8,6 +8,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 // WASM SSE 解析 mock 为纯 JS（仅 OpenAI envelope，与生产 extractContent 语义一致）
+vi.mock("../wasm/aether_sse_bg.wasm", () => ({ default: {} }));
 vi.mock("../wasm/aether_sse.js", () => ({
   default: async () => {},
   SseState: class {

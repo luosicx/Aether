@@ -45,10 +45,15 @@ wrangler login
 ## 3. 部署 Worker
 
 ```bash
+# WASM 产物不纳入 Git，首次部署或修改 rust/ 后必须先构建
+rustup target add wasm32-unknown-unknown
+cargo install wasm-pack --locked
 cd CloudflareWorkers
+npm ci
+npm run build:wasm
 
 # 首次部署（会读取 wrangler.toml）
-wrangler deploy
+npx wrangler deploy
 ```
 
 部署成功后，wrangler 输出形如 `https://aether-bff.<your-subdomain>.workers.dev` 的访问地址，即为 BFF endpoint。

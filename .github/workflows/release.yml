@@ -491,7 +491,7 @@ jobs:
   build-bff:
     needs: meta
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       RELEASE_VERSION: ${{ needs.meta.outputs.version }}
     steps:
@@ -499,6 +499,25 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.commit }}
           persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: bff-release-wasm
+
+      - name: Install wasm-pack
+        run: |
+          if command -v wasm-pack > /dev/null 2>&1; then
+            wasm-pack --version
+          else
+            cargo install wasm-pack --locked
+          fi
 
       - name: Setup Node.js
         # D-1: Node.js 20 已于 2026-04-30 EOL，升级到 22 LTS（向后兼容）
@@ -508,8 +527,14 @@ jobs:
 
       - name: Install dependencies
         working-directory: CloudflareWorkers
+        run: npm ci --no-audit --no-fund
+
+      - name: Build WASM assets
+        working-directory: CloudflareWorkers
         run: |
-          if [ -f package.json ]; then npm install --no-audit --no-fund || true; fi
+          npm run build:wasm
+          test -s wasm/aether_sse.js
+          test -s wasm/aether_sse_bg.wasm
 
       - name: Run tests (best-effort)
         # M-C6: 原 `continue-on-error: true` + `|| true` 双重吞错，测试失败时 step 状态
@@ -527,6 +552,51 @@ jobs:
             -x "CloudflareWorkers/.wrangler/*" \
             -x "CloudflareWorkers/.dev.vars"
           ls -lh "Aether-BFF-${RELEASE_VERSION}.zip"
+
+      - name: Verify BFF bundle
+        env:
+          BFF_BUNDLE: Aether-BFF-${{ needs.meta.outputs.version }}.zip
+        run: |
+          verify_dir="$(mktemp -d)"
+          unzip -q "$BFF_BUNDLE" -d "$verify_dir"
+          bundle_root="$verify_dir/CloudflareWorkers"
+          test -s "$bundle_root/wasm/aether_sse.js"
+          test -s "$bundle_root/wasm/aether_sse_bg.wasm"
+
+          node --input-type=module - "$bundle_root" <<'JS'
+          import { readFileSync } from "node:fs";
+          import { resolve } from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          const root = process.argv[2];
+          const { initSync, SseState, Redactor } = await import(
+            pathToFileURL(resolve(root, "wasm/aether_sse.js")).href
+          );
+          initSync({ module: readFileSync(resolve(root, "wasm/aether_sse_bg.wasm")) });
+
+          const content = new SseState().extractContent(
+            'data: {"choices":[{"delta":{"content":"Hi"}}]}'
+          );
+          if (content !== "Hi") {
+            throw new Error(`BFF SSE smoke test failed: ${content}`);
+          }
+          const redacted = Redactor.redact("联系 user@example.com");
+          if (redacted !== "联系 [REDACTED_EMAIL]") {
+            throw new Error(`BFF redaction smoke test failed: ${redacted}`);
+          }
+          console.log("Verified BFF SSE parsing and redaction from release bundle");
+          JS
+
+          (
+            cd "$bundle_root"
+            WRANGLER_SEND_METRICS=false \
+              "$GITHUB_WORKSPACE/CloudflareWorkers/node_modules/.bin/wrangler" \
+              deploy --dry-run --outdir "$verify_dir/deploy"
+          )
+          test -s "$verify_dir/deploy/worker.js"
+          wasm_output="$(find "$verify_dir/deploy" -maxdepth 1 -type f -name '*.wasm' -size +0c -print -quit)"
+          test -n "$wasm_output"
+          echo "Verified Wrangler deployment bundle includes: $wasm_output"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
