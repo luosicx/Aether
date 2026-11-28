@@ -15,7 +15,7 @@ thiserror = "1"
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
 unicode-segmentation = "1"
 sha2 = "0.10"
-wasmtime = { version = "29", default-features = false, features = ["runtime", "cranelift", "pulley"] }
+wasmtime = { version = "36", default-features = false, features = ["runtime", "cranelift", "pulley"] }
 # candle 端侧推理（CPU 默认；Metal 通过 feature 开启，iOS 真机构建时启用）
 candle-core = { version = "0.8", default-features = false }
 candle-nn = { version = "0.8", default-features = false }
