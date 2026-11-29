@@ -10,6 +10,8 @@
  * 默认每 userId 每分钟 60 次（capacity=60, refillRate=1/sec）。
  */
 
+import { loadCoreWasm } from "./core-wasm.js";
+
 // RateLimiter WASM 懒加载单例；WASM 产物不可用时降级纯 JS 令牌桶（算法等价）
 let _RateLimiterCtor = null;
 let _wasmLoadFailed = false;
@@ -17,8 +19,7 @@ async function getRateLimiterCtor() {
   if (_RateLimiterCtor) return _RateLimiterCtor;
   if (_wasmLoadFailed) return null;
   try {
-    const mod = await import("../../wasm/aether_sse.js");
-    await mod.default();
+    const mod = await loadCoreWasm();
     _RateLimiterCtor = mod.RateLimiter;
   } catch (err) {
     console.error("ratelimit: WASM 不可用，降级纯 JS 令牌桶:", err && err.message);

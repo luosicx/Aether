@@ -5,6 +5,8 @@
  * 本模块只保留与 D1 无关的纯函数：分块与 token 估算。
  */
 
+import { loadCoreWasm } from "./core-wasm.js";
+
 /**
  * 简单分块（兜底）：按固定字符数切分文档（中文友好，不按单词）。
  * 保留供 WASM 不可用时回退，正常流程请用异步 `chunkDocument`。
@@ -28,8 +30,7 @@ function chunkText(text, chunkSize = 2048, overlap = 256) {
 let _chunker = null;
 async function getChunker() {
   if (_chunker) return _chunker;
-  const mod = await import("../../wasm/aether_sse.js");
-  await mod.default();
+  const mod = await loadCoreWasm();
   _chunker = mod.Chunker;
   return _chunker;
 }
@@ -60,8 +61,7 @@ export async function chunkDocument(text, maxChars = 2048, overlapChars = 256) {
 let _tokenCounter = null;
 async function getTokenCounter() {
   if (_tokenCounter) return _tokenCounter;
-  const mod = await import("../../wasm/aether_sse.js");
-  await mod.default();
+  const mod = await loadCoreWasm();
   _tokenCounter = mod.TokenCounter;
   return _tokenCounter;
 }

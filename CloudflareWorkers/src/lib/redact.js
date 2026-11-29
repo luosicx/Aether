@@ -5,12 +5,13 @@
  * 统一 Apple/Workers/Android 三端脱敏算法。
  */
 
+import { loadCoreWasm } from "./core-wasm.js";
+
 // Redactor WASM 懒加载单例
 let _redactor = null;
 async function getRedactor() {
   if (_redactor) return _redactor;
-  const mod = await import("../../wasm/aether_sse.js");
-  await mod.default();
+  const mod = await loadCoreWasm();
   _redactor = mod.Redactor;
   return _redactor;
 }

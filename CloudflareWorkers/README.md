@@ -83,16 +83,28 @@ BFF 对外暴露统一的 HTTP / SSE 契约，三端客户端各自实现 BFF �
 
 ```bash
 cd CloudflareWorkers
-npm install
+npm ci
 ```
 
-### 2. 登录 Cloudflare
+### 2. 构建 Rust WASM
+
+WASM 产物由 Rust 生成且不纳入 Git，首次部署或修改 `rust/` 后必须先构建：
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-pack --locked
+npm run build:wasm
+test -s wasm/aether_sse.js
+test -s wasm/aether_sse_bg.wasm
+```
+
+### 3. 登录 Cloudflare
 
 ```bash
 npx wrangler login
 ```
 
-### 3. 创建 KV namespace（BFF Token）
+### 4. 创建 KV namespace（BFF Token）
 
 ```bash
 npx wrangler kv namespace create bff_tokens
@@ -106,7 +118,7 @@ npx wrangler kv namespace create bff_tokens
 npx wrangler kv key put --binding=bff_tokens "test-token-123" '{"userId":"user-1","name":"测试用户"}'
 ```
 
-### 4. 创建 D1 数据库
+### 5. 创建 D1 数据库
 
 ```bash
 npx wrangler d1 create aether-bff-db
@@ -114,7 +126,7 @@ npx wrangler d1 create aether-bff-db
 
 将输出的 `database_id` 填入 `wrangler.toml` 的 `[[d1_databases]] database_id`。
 
-### 5. 初始化数据库 schema
+### 6. 初始化数据库 schema
 
 ```bash
 npx wrangler d1 execute aether-bff-db --file=schema.sql
@@ -126,20 +138,20 @@ npx wrangler d1 execute aether-bff-db --file=schema.sql
 npx wrangler d1 execute aether-bff-db --local --file=schema.sql
 ```
 
-### 6. 配置 Secrets（上游 LLM API Key）
+### 7. 配置 Secrets（上游 LLM API Key）
 
 ```bash
 npx wrangler secret put DEEPSEEK_API_KEY
 npx wrangler secret put QWEN_API_KEY
 ```
 
-### 7. 部署
+### 8. 部署
 
 ```bash
 npm run deploy
 ```
 
-### 8. 本地开发
+### 9. 本地开发
 
 ```bash
 npm run dev
