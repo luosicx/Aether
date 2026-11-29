@@ -13,7 +13,7 @@
 | iOS Deployment Target | 17.0+ | 真机与模拟器均需 ≥ iOS 17 |
 | macOS Deployment Target | 14+ | macOS 目标平台 |
 | Git | 2.30+ | 提交与 PR |
-| Node.js（可选） | 20+ | 部署 BFF Cloudflare Workers 时使用 |
+| Node.js（可选） | 22.12+ | 部署 BFF Cloudflare Workers 时使用（Wrangler 4 要求） |
 | Android（可选） | Android Studio Hedgehog+ / JDK 17 / Android SDK 35（Build Tools 35.0.0）/ Kotlin 1.9+ / NDK r25+ / Gradle 8.7 | Gradle 8.7 已随仓库提交 `gradlew`，无需手动安装；NDK 用于编译 Rust .so；可选 Rust 1.75+ 与 target `aarch64-linux-android` + `x86_64-linux-android` |
 | Windows（可选） | Windows 10/11 x64 / .NET 8 SDK / Visual Studio 2022 或 VS Code / Rust 1.75+（可选） | 构建 WPF Windows 客户端时使用；可选 Rust target `x86_64-pc-windows-msvc` 生成 `aether_core_ffi.dll` |
 

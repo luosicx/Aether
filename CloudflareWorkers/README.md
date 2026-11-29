@@ -81,6 +81,8 @@ BFF 对外暴露统一的 HTTP / SSE 契约，三端客户端各自实现 BFF �
 
 ### 1. 安装依赖
 
+需要 Node.js 22.12+（Wrangler 4 的最低要求）。
+
 ```bash
 cd CloudflareWorkers
 npm ci
