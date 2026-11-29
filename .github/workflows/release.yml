@@ -403,6 +403,28 @@ jobs:
           ref: ${{ needs.meta.outputs.commit }}
           persist-credentials: false
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: windows-release
+
+      - name: Build Rust DLL (aether-core-ffi)
+        working-directory: rust
+        run: cargo build -p aether-core-ffi --target x86_64-pc-windows-msvc --release --locked
+
+      - name: Stage Rust DLL into Native
+        shell: bash
+        run: |
+          mkdir -p windows/Aether.Windows/Native
+          cp rust/target/x86_64-pc-windows-msvc/release/aether_core_ffi.dll windows/Aether.Windows/Native/
+          test -s windows/Aether.Windows/Native/aether_core_ffi.dll
+
       - name: Setup .NET 8
         uses: actions/setup-dotnet@v6
         with:
@@ -432,8 +454,28 @@ jobs:
             Write-Error "publish folder not found: $source"
             exit 1
           }
+          $dll = Join-Path $source "aether_core_ffi.dll"
+          if (-Not (Test-Path $dll -PathType Leaf) -or (Get-Item $dll).Length -eq 0) {
+            throw "Rust DLL not found in publish output: $dll"
+          }
           Compress-Archive -Path "$source/*" -DestinationPath $dest -CompressionLevel Optimal
-          Write-Host "Created $dest"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead([string](Resolve-Path $dest))
+          try {
+            $dllEntry = @($archive.Entries | Where-Object { [System.IO.Path]::GetFileName($_.FullName) -eq "aether_core_ffi.dll" })
+            $exeEntry = @($archive.Entries | Where-Object { [System.IO.Path]::GetFileName($_.FullName) -eq "Aether.exe" })
+            if ($dllEntry.Count -ne 1 -or $exeEntry.Count -ne 1) {
+              throw "ZIP must contain exactly one aether_core_ffi.dll and Aether.exe"
+            }
+            $dllParent = Split-Path $dllEntry[0].FullName -Parent
+            $exeParent = Split-Path $exeEntry[0].FullName -Parent
+            if ($dllParent -ne $exeParent) {
+              throw "ZIP native DLL must be in the same directory as Aether.exe"
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          Write-Host "Created and verified $dest"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
