@@ -109,6 +109,16 @@ function withCors(request, env, resp) {
   return out;
 }
 
+async function authFailureResponse(request, env) {
+  // CF-Connecting-IP 由 Cloudflare 注入，鉴权失败按来源 IP 限流。
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const ipRl = await checkRateLimit("authfail:" + ip, env, 120);
+  if (!ipRl.allowed) {
+    return rateLimitResponse(ipRl.retryAfter);
+  }
+  return jsonError(401, "BFF Token 缺失或无效");
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -235,13 +245,7 @@ async function dispatch(route, request, env, ctx) {
   // 1. 鉴权
   const auth = await authenticate(request, env);
   if (!auth) {
-    // 鉴权失败按来源 IP 限流，缓解 token 暴力枚举（CF-Connecting-IP 由 Cloudflare 注入）
-    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-    const ipRl = await checkRateLimit("authfail:" + ip, env, 120);
-    if (!ipRl.allowed) {
-      return rateLimitResponse(ipRl.retryAfter);
-    }
-    return jsonError(401, "BFF Token 缺失或无效");
+    return authFailureResponse(request, env);
   }
 
   // 2. 限流：所有受保护端点统一按 userId 限流
@@ -395,7 +399,7 @@ async function proxyLLM(request, env, ctx) {
   // 1. 鉴权：复用统一实现，确保 expiresAt 过期 token 被拒绝
   const auth = await authenticate(request, env);
   if (!auth) {
-    return jsonError(401, "BFF Token 缺失或无效");
+    return authFailureResponse(request, env);
   }
 
   // 2. 路径白名单：禁止把 BFF 当作任意路径的上游代理
