@@ -1,6 +1,9 @@
 {
   "name": "aether-bff",
   "version": "1.0.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "description": "Aether 跨平台业务网关 BFF（Cloudflare Workers）",
   "main": "worker.js",
   "scripts": {
