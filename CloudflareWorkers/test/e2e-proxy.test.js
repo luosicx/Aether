@@ -16,7 +16,12 @@ vi.mock("../src/lib/ratelimit.js", async (importActual) => {
   const actual = await importActual();
   return {
     ...actual,
-    checkRateLimit: async () => mocks.rateLimit,
+    checkRateLimit: async (key, env, limit) => {
+      if (typeof mocks.rateLimit === "function") {
+        return mocks.rateLimit(key, env, limit);
+      }
+      return mocks.rateLimit;
+    },
   };
 });
 
@@ -112,6 +117,49 @@ describe("E2E / POST 兜底代理", () => {
       makeCtx()
     );
     expect(resp.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("连续无效 token 按来源 IP 限流，第 121 次返回 429 + Retry-After", async () => {
+    const ip = "203.0.113.10";
+    let attempts = 0;
+    mocks.rateLimit = async (key, _env, limit) => {
+      expect(key).toBe("authfail:" + ip);
+      expect(limit).toBe(120);
+      attempts += 1;
+      return attempts <= 120
+        ? { allowed: true, remaining: 120 - attempts }
+        : { allowed: false, retryAfter: 7 };
+    };
+
+    const env = makeEnv();
+    const ctx = makeCtx();
+    for (let i = 0; i < 120; i++) {
+      const resp = await worker.fetch(
+        makeRequest("/v1/chat/completions", {
+          token: "invalid-token",
+          headers: { "CF-Connecting-IP": ip },
+          body: chatBody,
+        }),
+        env,
+        ctx
+      );
+      expect(resp.status).toBe(401);
+    }
+
+    const blocked = await worker.fetch(
+      makeRequest("/v1/chat/completions", {
+        token: "invalid-token",
+        headers: { "CF-Connecting-IP": ip },
+        body: chatBody,
+      }),
+      env,
+      ctx
+    );
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("Retry-After")).toBe("7");
+    expect(await blocked.json()).toEqual({ error: "rate limited" });
+    expect(attempts).toBe(121);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
