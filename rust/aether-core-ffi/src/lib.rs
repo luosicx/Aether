@@ -678,6 +678,34 @@ pub extern "C" fn aether_inference_new() -> *mut AetherInferenceEngine {
     }))
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InferenceParams {
+    temperature: Option<f64>,
+    max_tokens: Option<usize>,
+    repeat_penalty: Option<f32>,
+    repeat_last_n: Option<usize>,
+    top_p: Option<f64>,
+    seed: Option<u64>,
+    eos_token_id: Option<u32>,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn parse_inference_config(params_json: &str) -> Result<InferenceConfig, serde_json::Error> {
+    let params: InferenceParams = serde_json::from_str(params_json)?;
+    let defaults = InferenceConfig::default();
+    Ok(InferenceConfig {
+        temperature: params.temperature.unwrap_or(defaults.temperature),
+        max_tokens: params.max_tokens.unwrap_or(defaults.max_tokens),
+        repeat_penalty: params.repeat_penalty.unwrap_or(defaults.repeat_penalty),
+        repeat_last_n: params.repeat_last_n.unwrap_or(defaults.repeat_last_n),
+        top_p: params.top_p.unwrap_or(defaults.top_p),
+        seed: params.seed,
+        eos_token_id: params.eos_token_id,
+    })
+}
+
 /// 加载本地 safetensors 模型目录。
 ///
 /// model_dir 应包含：config.json / tokenizer.json / model.safetensors
@@ -720,34 +748,49 @@ pub unsafe extern "C" fn aether_inference_load_model(
         }
     };
 
-    #[derive(serde::Deserialize)]
-    struct Params {
-        temperature: Option<f64>,
-        max_tokens: Option<usize>,
-        repeat_penalty: Option<f32>,
-        repeat_last_n: Option<usize>,
-        top_p: Option<f64>,
-        seed: Option<u64>,
-        eos_token_id: Option<u32>,
-    }
-    let params: Params = match serde_json::from_str(params_str) {
-        Ok(p) => p,
+    let config = match parse_inference_config(params_str) {
+        Ok(config) => config,
         Err(_) => return 1,
-    };
-
-    let config = InferenceConfig {
-        temperature: params.temperature.unwrap_or(0.7),
-        max_tokens: params.max_tokens.unwrap_or(1024),
-        repeat_penalty: params.repeat_penalty.unwrap_or(1.1),
-        repeat_last_n: params.repeat_last_n.unwrap_or(64),
-        top_p: params.top_p.unwrap_or(0.9),
-        seed: params.seed,
-        eos_token_id: params.eos_token_id,
     };
 
     let engine = &mut *engine;
     let result = load_model_impl(&mut engine.inner, &dir_str, config);
     if result.is_ok() {
+        0
+    } else {
+        1
+    }
+}
+
+/// 更新已加载模型的推理参数，无需重新加载模型。
+///
+/// 参数格式与 `aether_inference_load_model` 相同。
+/// 返回：成功 0，失败返回 1。
+/// # Safety
+/// `engine` 来自 `aether_inference_new`；`params_json` 合法 NUL 结尾 UTF-8。
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[no_mangle]
+pub unsafe extern "C" fn aether_inference_configure(
+    engine: *mut AetherInferenceEngine,
+    params_json: *const c_char,
+) -> i32 {
+    if engine.is_null() {
+        return 1;
+    }
+    let params_str = if params_json.is_null() {
+        "{}"
+    } else {
+        match CStr::from_ptr(params_json).to_str() {
+            Ok(s) => s,
+            Err(_) => return 1,
+        }
+    };
+    let config = match parse_inference_config(params_str) {
+        Ok(config) => config,
+        Err(_) => return 1,
+    };
+    let engine = &*engine;
+    if engine.inner.configure(config).is_ok() {
         0
     } else {
         1
@@ -951,6 +994,67 @@ fn to_parsed_chunk_json(p: &ParsedChunk) -> *mut c_char {
     serde_json::to_string(&view)
         .map(|j| to_cstring(&j))
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
+mod inference_tests {
+    use super::*;
+
+    #[test]
+    fn parses_camel_case_inference_params() {
+        let config = parse_inference_config(
+            r#"{"temperature":0.2,"maxTokens":17,"repeatPenalty":1.3,"repeatLastN":8,"topP":0.8,"seed":42,"eosTokenId":151643}"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.temperature, 0.2);
+        assert_eq!(config.max_tokens, 17);
+        assert_eq!(config.repeat_penalty, 1.3);
+        assert_eq!(config.repeat_last_n, 8);
+        assert_eq!(config.top_p, 0.8);
+        assert_eq!(config.seed, Some(42));
+        assert_eq!(config.eos_token_id, Some(151643));
+    }
+
+    #[test]
+    fn empty_inference_params_use_defaults() {
+        let config = parse_inference_config("{}").unwrap();
+        let defaults = InferenceConfig::default();
+
+        assert_eq!(config.temperature, defaults.temperature);
+        assert_eq!(config.max_tokens, defaults.max_tokens);
+        assert_eq!(config.repeat_penalty, defaults.repeat_penalty);
+        assert_eq!(config.repeat_last_n, defaults.repeat_last_n);
+        assert_eq!(config.top_p, defaults.top_p);
+        assert_eq!(config.seed, defaults.seed);
+        assert_eq!(config.eos_token_id, defaults.eos_token_id);
+    }
+
+    #[test]
+    fn configure_requires_loaded_model_and_valid_json() {
+        let mut engine = AetherInferenceEngine {
+            inner: InferenceEngine::new(),
+        };
+        let params = CString::new("{}").unwrap();
+
+        assert_eq!(
+            unsafe { aether_inference_configure(&mut engine, params.as_ptr()) },
+            1
+        );
+        assert_eq!(
+            unsafe { aether_inference_configure(std::ptr::null_mut(), params.as_ptr()) },
+            1
+        );
+        assert_eq!(
+            unsafe { aether_inference_configure(&mut engine, std::ptr::null()) },
+            1
+        );
+        let invalid = CString::new("{").unwrap();
+        assert_eq!(
+            unsafe { aether_inference_configure(&mut engine, invalid.as_ptr()) },
+            1
+        );
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

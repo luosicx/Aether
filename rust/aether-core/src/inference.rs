@@ -139,6 +139,17 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// 更新已加载模型的推理参数，无需重新加载模型。
+    pub fn configure(&self, mut config: InferenceConfig) -> Result<(), InferenceError> {
+        let mut guard = self.inner.lock().unwrap();
+        let loaded = guard.as_mut().ok_or(InferenceError::NotLoaded)?;
+        if config.eos_token_id.is_none() {
+            config.eos_token_id = loaded.config.eos_token_id;
+        }
+        loaded.config = config;
+        Ok(())
+    }
+
     /// 卸载模型，释放内存。
     pub fn unload(&self) {
         *self.inner.lock().unwrap() = None;
@@ -374,6 +385,10 @@ mod tests {
     }
 
     fn tiny_engine(max_tokens: usize) -> InferenceEngine {
+        tiny_engine_with_eos(max_tokens, None)
+    }
+
+    fn tiny_engine_with_eos(max_tokens: usize, eos_token_id: Option<u32>) -> InferenceEngine {
         let engine = InferenceEngine::new();
         let device = Device::Cpu;
         let config = InferenceConfig {
@@ -381,6 +396,7 @@ mod tests {
             max_tokens,
             repeat_penalty: 1.0,
             seed: Some(42),
+            eos_token_id,
             ..Default::default()
         };
         engine
@@ -627,6 +643,55 @@ mod tests {
             InferenceError::Unsupported("metal".into()).to_string(),
             "不支持的操作: metal"
         );
+    }
+
+    #[test]
+    fn configure_updates_generation_limits_without_reloading() {
+        let engine = tiny_engine(3);
+        let config = InferenceConfig {
+            temperature: 0.0,
+            max_tokens: 1,
+            seed: Some(42),
+            ..Default::default()
+        };
+
+        engine.configure(config).unwrap();
+
+        let tokens = engine.generate("hello world").unwrap();
+        assert_eq!(tokens.len(), 1);
+        {
+            let loaded = engine.inner.lock().unwrap();
+            let loaded = loaded.as_ref().unwrap();
+            assert_eq!(loaded.config.max_tokens, 1);
+            assert_eq!(loaded.config.temperature, 0.0);
+        }
+        assert!(engine.is_loaded());
+    }
+
+    #[test]
+    fn configure_preserves_loaded_eos_token_id_when_omitted() {
+        let engine = tiny_engine_with_eos(3, Some(7));
+
+        engine
+            .configure(InferenceConfig {
+                max_tokens: 1,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let loaded = engine.inner.lock().unwrap();
+        let loaded = loaded.as_ref().unwrap();
+        assert_eq!(loaded.config.eos_token_id, Some(7));
+        assert_eq!(loaded.config.max_tokens, 1);
+    }
+
+    #[test]
+    fn configure_without_load_errors() {
+        let engine = InferenceEngine::new();
+
+        let result = engine.configure(InferenceConfig::default());
+
+        assert!(matches!(result, Err(InferenceError::NotLoaded)));
     }
 
     #[test]

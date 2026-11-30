@@ -391,6 +391,20 @@ int32_t aether_inference_load_model(struct AetherInferenceEngine *engine,
 
 #if !defined(__wasm32__)
 /**
+ * 更新已加载模型的推理参数，无需重新加载模型。
+ *
+ * 参数格式与 aether_inference_load_model 相同。
+ * 返回：成功 0，失败返回 1。
+ * # Safety
+ * `engine` 来自 `aether_inference_new`；`params_json` 合法 NUL 结尾 UTF-8。
+ */
+AETHER_EXPORT
+int32_t aether_inference_configure(struct AetherInferenceEngine *engine,
+                                   const char *params_json);
+#endif
+
+#if !defined(__wasm32__)
+/**
  * 流式生成文本，返回 JSON 数组（每个元素含 text 与 isEnd）。
  * 格式：`[{"text":"hello","isEnd":false},...]`
  * 调用方需用 `aether_free_string` 释放返回值。失败返回空指针。

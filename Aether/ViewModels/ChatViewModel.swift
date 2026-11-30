@@ -216,6 +216,7 @@ final class ChatViewModel {
             onMessageAppend: { [weak self] msg in self?.messages.append(msg) },
             onErrorMessageChange: { [weak self] value in self?.errorMessage = value }
         )
+        loadOnDeviceConfig()
         if onDeviceConfig.autoSwitchOnNetworkLoss {
             startNetworkMonitoring()
         }
@@ -235,6 +236,14 @@ final class ChatViewModel {
 
     /// 启动网络状态监听。断网切端侧推理，联网切回原 provider。
     private func startNetworkMonitoring() { networkFallbackCoordinator.startNetworkMonitoring() }
+
+    private func loadOnDeviceConfig() {
+        guard let data = UserDefaults.standard.data(forKey: OnDeviceConfig.userDefaultsKey) else {
+            onDeviceConfig = .default
+            return
+        }
+        onDeviceConfig = (try? JSONDecoder().decode(OnDeviceConfig.self, from: data)) ?? .default
+    }
 
     /// 切换到端侧推理，保存当前 provider 供联网后恢复。
     func switchToOnDevice() { networkFallbackCoordinator.switchToOnDevice() }
@@ -573,6 +582,10 @@ final class ChatViewModel {
 
         // Day 12+13+16: SmartRouter 决定模型名，按实际 provider 映射（端侧降级到云端时映射到云端 provider 的模型）
         let requestProvider = effectiveProviderForRequest()
+        let usesOnDevice = requestProvider == .onDevice
+        if usesOnDevice {
+            loadOnDeviceConfig()
+        }
         let effectiveModel: String
         if modelSelectionMode == "auto" {
             let routed = SmartRouter.route(input: ctx.text, toolsEnabled: toolsEnabled, hasImage: pendingImage != nil)
@@ -583,8 +596,8 @@ final class ChatViewModel {
         let chatConfig = ChatConfig(
             model: effectiveModel,
             systemPrompt: ctx.conversation.systemPrompt,
-            maxTokens: 2048,
-            temperature: 0.7
+            maxTokens: usesOnDevice ? onDeviceConfig.maxTokens : 2048,
+            temperature: usesOnDevice ? onDeviceConfig.temperature : 0.7
         )
         // Day 14: 记录 LLM 请求开始时间 + 发送前埋点 messageSent（粗估 inputText.count / 4）
         let llmStartTime = Date()

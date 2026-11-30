@@ -18,9 +18,8 @@ import AetherRustC
 /// ```
 ///
 /// 线程安全契约：实例应仅在单一 actor 中使用（如 `MLXInferenceEngine` actor
-/// 持有 `rustEngine`）。跨 actor 共享需在调用点加 NSLock，否则并发 `generate`
-/// 会破坏 KV cache 导致输出错乱。Rust FFI 层（`aether_inference_generate`）
-/// 仅对 `Option<LoadedModel>` 加 Mutex 保护加载状态，推理过程本身未加锁。
+/// 持有 `rustEngine`），避免跨 actor 并发调用 FFI 生命周期操作。Rust core 的
+/// Mutex 会串行化生成与参数更新，保证 KV cache 不被并发生成破坏。
 public final class AetherRustInferenceEngine: @unchecked Sendable {
     private let handle: OpaquePointer
 
@@ -52,6 +51,17 @@ public final class AetherRustInferenceEngine: @unchecked Sendable {
         }
     }
 
+    /// 更新已加载模型的推理参数，无需重新加载模型。
+    public func configure(_ config: AetherRustInferenceConfig) throws {
+        let paramsJson = config.encodeJSON()
+        let result = paramsJson.withCString { paramsCStr in
+            aether_inference_configure(handle, paramsCStr)
+        }
+        guard result == 0 else {
+            throw AetherRustInferenceError.inferenceFailed
+        }
+    }
+
     /// 模型是否已加载。
     public var isLoaded: Bool {
         aether_inference_is_loaded(handle)
@@ -78,6 +88,15 @@ public final class AetherRustInferenceEngine: @unchecked Sendable {
         defer { aether_free_string(cResult) }
         let json = String(cString: cResult)
         return try AetherRustGeneratedToken.decodeArray(from: json)
+    }
+
+    /// 应用本次生成参数后生成文本。
+    public func generate(
+        prompt: String,
+        config: AetherRustInferenceConfig
+    ) throws -> [AetherRustGeneratedToken] {
+        try configure(config)
+        return try generate(prompt: prompt)
     }
 
     /// 一次性生成完整文本（非流式）。
