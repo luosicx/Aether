@@ -1,4 +1,5 @@
 import XCTest
+import SwiftData
 import AetherFoundation
 import AetherServices
 import AetherDesign
@@ -6,7 +7,26 @@ import AetherUI
 @testable import Aether
 
 /// Day 16: 端侧推理配置 + ModelProvider.onDevice 元信息单元测试。
+@MainActor
 final class OnDeviceConfigTests: XCTestCase {
+    private var container: ModelContainer!
+    private var context: ModelContext!
+
+    override func setUp() async throws {
+        container = try ModelContainer(
+            for: Conversation.self, ChatMessage.self, UserPreference.self, DocumentChunk.self,
+            MessageFeedback.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        context = ModelContext(container)
+        KeychainManager.shared.backend = InMemoryKeychainBackend()
+    }
+
+    override func tearDown() async throws {
+        context = nil
+        container = nil
+        KeychainManager.shared.backend = SystemKeychainBackend()
+    }
 
     // MARK: - 1. 默认配置
 
@@ -100,5 +120,64 @@ final class OnDeviceConfigTests: XCTestCase {
 
         XCTAssertEqual(decoded.modelPath, customModelPath, "往返后 modelPath 应保持一致")
         XCTAssertEqual(decoded, original, "往返后整体应相等")
+    }
+
+    func testOnDeviceUsesStoredGenerationConfig() async throws {
+        let key = OnDeviceConfig.userDefaultsKey
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        var stored = OnDeviceConfig.default
+        stored.autoSwitchOnNetworkLoss = false
+        stored.maxTokens = 123
+        stored.temperature = 0.25
+        UserDefaults.standard.set(try JSONEncoder().encode(stored), forKey: key)
+
+        let mock = MockLLMProvider()
+        mock.chatChunks = ["端侧回复"]
+        let vm = ChatViewModel(client: mock)
+        vm.selectedProvider = .onDevice
+        let conv = Conversation(title: "测试", systemPrompt: "你是助手")
+        context.insert(conv)
+
+        await vm.processMessage("你好", conversation: conv, modelContext: context)
+
+        XCTAssertEqual(mock.capturedConfig?.maxTokens, 123)
+        XCTAssertEqual(mock.capturedConfig?.temperature, 0.25)
+    }
+
+    func testCloudProviderKeepsDefaultGenerationConfig() async throws {
+        try KeychainManager.shared.saveAPIKey("test-key", for: .deepseek)
+        let key = OnDeviceConfig.userDefaultsKey
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        var stored = OnDeviceConfig.default
+        stored.autoSwitchOnNetworkLoss = false
+        stored.maxTokens = 123
+        stored.temperature = 0.25
+        UserDefaults.standard.set(try JSONEncoder().encode(stored), forKey: key)
+
+        let mock = MockLLMProvider()
+        mock.chatChunks = ["云端回复"]
+        let vm = ChatViewModel(client: mock)
+        vm.selectedProvider = .deepseek
+        let conv = Conversation(title: "测试", systemPrompt: "你是助手")
+        context.insert(conv)
+
+        await vm.processMessage("你好", conversation: conv, modelContext: context)
+
+        XCTAssertEqual(mock.capturedConfig?.maxTokens, 2048)
+        XCTAssertEqual(mock.capturedConfig?.temperature, 0.7)
     }
 }

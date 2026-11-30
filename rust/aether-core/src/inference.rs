@@ -657,6 +657,8 @@ mod tests {
 
         engine.configure(config).unwrap();
 
+        let tokens = engine.generate("hello world").unwrap();
+        assert_eq!(tokens.len(), 1);
         {
             let loaded = engine.inner.lock().unwrap();
             let loaded = loaded.as_ref().unwrap();
