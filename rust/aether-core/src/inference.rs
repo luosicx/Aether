@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use candle_core::{Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::generation::LogitsProcessor;
-use candle_transformers::models::qwen2::{Config, Model as Qwen2Model};
+use candle_transformers::models::qwen2::{Config, ModelForCausalLM as Qwen2Model};
 use tokenizers::Tokenizer;
 
 /// 推理配置。对应 MLXInferenceEngine 的加载参数。
@@ -93,7 +93,7 @@ pub struct InferenceEngine {
 }
 
 /// 生成结果（单 token）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedToken {
     /// token 对应的文本片段。
     pub text: String,
@@ -165,6 +165,11 @@ impl InferenceEngine {
             .encode(prompt, true)
             .map_err(|e| InferenceError::Inference(e.to_string()))?;
         let mut input_ids: Vec<u32> = tokens.get_ids().to_vec();
+        if input_ids.is_empty() {
+            return Err(InferenceError::Inference("提示词未产生 token".into()));
+        }
+        loaded.model.clear_kv_cache();
+        let mut seqlen_offset = 0;
 
         let seed = loaded.config.seed.unwrap_or_else(|| {
             use std::time::{SystemTime, UNIX_EPOCH};
@@ -182,19 +187,14 @@ impl InferenceEngine {
         let mut result = Vec::new();
         let mut generated_tokens: Vec<u32> = Vec::new();
 
-        // 逐 token 生成
+        // 首轮 prefill 完整提示词，后续仅前向最后一个 token 并复用 KV cache。
         for _ in 0..loaded.config.max_tokens {
-            let seqlen_offset = input_ids.len().saturating_sub(1);
-
-            // 构造输入 tensor
             let input_tensor = Tensor::new(input_ids.as_slice(), &loaded.device)?.unsqueeze(0)?;
+            let logits = loaded.model.forward(&input_tensor, seqlen_offset)?;
+            seqlen_offset += input_ids.len();
 
-            // 前向传播（无 KV cache，每次全量；简化实现，正确但较慢）
-            let logits = loaded.model.forward(&input_tensor, seqlen_offset, None)?;
-
-            // 取最后一个 token 的 logits
             let logits = logits.squeeze(0)?;
-            let last_row = logits.get(logits.dim(0)? - 1)?;
+            let last_row = logits.get(0)?;
 
             // 应用重复惩罚
             let last_n = loaded.config.repeat_last_n.min(generated_tokens.len());
@@ -230,6 +230,7 @@ impl InferenceEngine {
             });
 
             generated_tokens.push(next_token);
+            input_ids.clear();
             input_ids.push(next_token);
         }
 
@@ -256,7 +257,271 @@ impl Default for InferenceEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+    use candle_core::DType;
+    use candle_nn::Activation;
+    use tokenizers::models::wordlevel::WordLevel;
+    use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+    fn tiny_config() -> Config {
+        Config {
+            vocab_size: 8,
+            hidden_size: 4,
+            intermediate_size: 8,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            max_position_embeddings: 16,
+            sliding_window: 16,
+            max_window_layers: 1,
+            tie_word_embeddings: false,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            use_sliding_window: false,
+            hidden_act: Activation::Silu,
+        }
+    }
+
+    fn nonzero_tensor(shape: &[usize], device: &Device, salt: usize) -> Tensor {
+        let len = shape.iter().product();
+        let values = (0..len)
+            .map(|index| ((index + salt) % 11) as f32 * 0.02 - 0.1)
+            .collect();
+        Tensor::from_vec(values, shape, device).unwrap()
+    }
+
+    fn tiny_var_builder(device: &Device) -> VarBuilder<'_> {
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "model.embed_tokens.weight".into(),
+            nonzero_tensor(&[8, 4], device, 0),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.weight".into(),
+            nonzero_tensor(&[4, 4], device, 1),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.q_proj.bias".into(),
+            nonzero_tensor(&[4], device, 2),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.k_proj.weight".into(),
+            nonzero_tensor(&[2, 4], device, 3),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.k_proj.bias".into(),
+            nonzero_tensor(&[2], device, 4),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.v_proj.weight".into(),
+            nonzero_tensor(&[2, 4], device, 5),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.v_proj.bias".into(),
+            nonzero_tensor(&[2], device, 6),
+        );
+        tensors.insert(
+            "model.layers.0.self_attn.o_proj.weight".into(),
+            nonzero_tensor(&[4, 4], device, 7),
+        );
+        tensors.insert(
+            "model.layers.0.mlp.gate_proj.weight".into(),
+            nonzero_tensor(&[8, 4], device, 8),
+        );
+        tensors.insert(
+            "model.layers.0.mlp.up_proj.weight".into(),
+            nonzero_tensor(&[8, 4], device, 9),
+        );
+        tensors.insert(
+            "model.layers.0.mlp.down_proj.weight".into(),
+            nonzero_tensor(&[4, 8], device, 10),
+        );
+        tensors.insert(
+            "model.layers.0.input_layernorm.weight".into(),
+            Tensor::ones(4, DType::F32, device).unwrap(),
+        );
+        tensors.insert(
+            "model.layers.0.post_attention_layernorm.weight".into(),
+            Tensor::ones(4, DType::F32, device).unwrap(),
+        );
+        tensors.insert(
+            "model.norm.weight".into(),
+            Tensor::ones(4, DType::F32, device).unwrap(),
+        );
+        tensors.insert("lm_head.weight".into(), nonzero_tensor(&[8, 4], device, 11));
+        VarBuilder::from_tensors(tensors, DType::F32, device)
+    }
+
+    fn tiny_model(device: &Device) -> Qwen2Model {
+        Qwen2Model::new(&tiny_config(), tiny_var_builder(device)).unwrap()
+    }
+
+    fn tiny_tokenizer() -> Tokenizer {
+        let vocab = [("<unk>", 0), ("hello", 1), ("world", 2)]
+            .into_iter()
+            .map(|(token, id)| (token.to_string(), id))
+            .collect();
+        let model = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("<unk>".to_string())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace));
+        tokenizer
+    }
+
+    fn tiny_engine(max_tokens: usize) -> InferenceEngine {
+        let engine = InferenceEngine::new();
+        let device = Device::Cpu;
+        let config = InferenceConfig {
+            temperature: 0.0,
+            max_tokens,
+            repeat_penalty: 1.0,
+            seed: Some(42),
+            ..Default::default()
+        };
+        engine
+            .load_from_components(
+                tiny_var_builder(&device),
+                tiny_tokenizer(),
+                &tiny_config(),
+                device.clone(),
+                config,
+            )
+            .unwrap();
+        engine
+    }
+
+    fn assert_logits_close(actual: &Tensor, expected: &Tensor) {
+        let actual = actual.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let expected = expected.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "logit {index}: {actual} != {expected}"
+            );
+        }
+    }
+
+    fn greedy_tokens(
+        model: &mut Qwen2Model,
+        prompt: &[u32],
+        max_tokens: usize,
+        device: &Device,
+    ) -> Vec<u32> {
+        let mut sequence = prompt.to_vec();
+        let mut generated = Vec::new();
+        for _ in 0..max_tokens {
+            model.clear_kv_cache();
+            let input = Tensor::new(sequence.as_slice(), device)
+                .unwrap()
+                .unsqueeze(0)
+                .unwrap();
+            let logits = model
+                .forward(&input, 0)
+                .unwrap()
+                .squeeze(0)
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let next_token = logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, left), (_, right)| left.total_cmp(right))
+                .map(|(index, _)| index as u32)
+                .unwrap();
+            generated.push(next_token);
+            sequence.push(next_token);
+        }
+        generated
+    }
+
+    #[test]
+    fn causal_lm_forward_returns_vocab_logits() {
+        let device = Device::Cpu;
+        let config = tiny_config();
+        let mut model = tiny_model(&device);
+        let input = Tensor::new(&[1u32, 2u32][..], &device)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+
+        let logits = model.forward(&input, 0).unwrap();
+
+        assert_eq!(logits.dims(), &[1, 1, config.vocab_size]);
+        assert!(logits
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .iter()
+            .any(|value| *value != 0.0));
+    }
+
+    #[test]
+    fn incremental_forward_matches_full_sequence() {
+        let device = Device::Cpu;
+        let mut cached_model = tiny_model(&device);
+        let mut full_model = tiny_model(&device);
+        let prefix = Tensor::new(&[1u32, 2u32][..], &device)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let next = Tensor::new(&[3u32][..], &device)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+        let sequence = Tensor::new(&[1u32, 2u32, 3u32][..], &device)
+            .unwrap()
+            .unsqueeze(0)
+            .unwrap();
+
+        cached_model.forward(&prefix, 0).unwrap();
+        let actual = cached_model.forward(&next, 2).unwrap();
+        let expected = full_model.forward(&sequence, 0).unwrap();
+
+        assert_logits_close(&actual, &expected);
+    }
+
+    #[test]
+    fn generate_matches_full_recomputation() {
+        let device = Device::Cpu;
+        let mut reference_model = tiny_model(&device);
+        let expected_ids = greedy_tokens(&mut reference_model, &[1, 2], 3, &device);
+        let tokenizer = tiny_tokenizer();
+        let expected_text: Vec<_> = expected_ids
+            .iter()
+            .map(|token| tokenizer.decode(&[*token], false).unwrap())
+            .collect();
+        let engine = tiny_engine(3);
+
+        let tokens = engine.generate("hello world").unwrap();
+
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| token.text.as_str())
+                .collect::<Vec<_>>(),
+            expected_text
+        );
+        assert!(tokens.iter().all(|token| !token.is_end));
+    }
+
+    #[test]
+    fn generate_is_repeatable_without_stale_cache() {
+        let engine = tiny_engine(2);
+
+        let first = engine.generate("hello world").unwrap();
+        let second = engine.generate("hello world").unwrap();
+
+        assert_eq!(first, second);
+    }
 
     #[test]
     fn engine_creation() {
